@@ -14,6 +14,10 @@ One skill, `/ei:run`, orchestrating five tasks:
 
 Every task starts with automatic project discovery (stack, resolved versions, architecture, conventions, entry points) and separates Discovery, Impact, Implementation, and Verification scopes. Business logic is traced across files and layers; BEFORE/AFTER architecture and business-flow Mermaid diagrams are source-linked; behavior is compared as `PRESERVED` / `CHANGED` / `MISSING` / `ADDED` / `UNKNOWN`. Every finding is tagged `VERIFIED` / `PARTIAL` / `INFERRED` / `UNKNOWN`.
 
+## Package security review — `/ei:packages`
+
+A third skill: before a package is installed or updated, check the candidate version (advisories, publisher/provenance changes, install scripts, added dependencies, static code indicators); or say `review all` / `راجع كل الباكدجز` to audit every locked package (direct, transitive, dev, optional) from `package-lock.json`, `pnpm-lock.yaml` or `yarn.lock`. Read-only — never installs or updates; failed checks are reported as Not checked, never skipped; no result is called "safe". Needs no credentials (public registry + OSV). See `skills/packages/SKILL.md`.
+
 ## Performance engineering — `/ei:performance` (Phase A)
 
 A second skill, independent of `/ei:run`: detect a project's settings and the machine's profiling tools, record baseline and candidate runs, compare them with noise-aware verdicts, and write a Markdown report. iOS-first (xctrace: Time Profiler, Allocations, Animation Hitches), plus Android (Perfetto, PSS, frame metrics, heapprofd). Reports only measured numbers; runs are stored outside the project (`~/.ei-performance/`). Phase A does not build, install, or parse iOS traces — see `skills/performance/SKILL.md`.
@@ -58,6 +62,7 @@ Details: `skills/run/references/architecture-strategy.md`. Used for large refact
 
 ```text
 .claude-plugin/plugin.json
+skills/packages/        # /ei:packages — SKILL.md, references/, scripts/ (pkg_lib, pkg_intel, pkg_review)
 skills/performance/     # /ei:performance — SKILL.md, references/, scripts/ (discover_*, perf_*, ios/, android/), templates/
 skills/run/
   SKILL.md              # orchestration: tasks, scopes, gates, review loop
