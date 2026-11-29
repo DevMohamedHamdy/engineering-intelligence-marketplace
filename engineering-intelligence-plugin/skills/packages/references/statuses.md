@@ -2,11 +2,13 @@
 
 | Status | Triggered by | Decision |
 |---|---|---|
-| Blocked | OSV `MAL-*` / "Malware in…" advisory; a critical code indicator (download-and-execute) | block |
+| Blocked | **registry 404** (package, or the requested version, confirmed not on npm); OSV `MAL-*` / "Malware in…" advisory; a critical code indicator (download-and-execute) | block |
 | High risk | CRITICAL/HIGH advisory affecting the version; publisher or repository changed; provenance lost; lifecycle script added/changed; credential-file access, decoded `eval`, obfuscation | manual-review |
-| Review required | any other advisory (medium/low/unknown); deprecated; release < 7 days old; maintainers changed; dependencies added; new network/process/env use | manual-review |
+| Review required | **insufficient history** (first published < 30 days ago or < 3 published versions; configurable); any other advisory (medium/low/unknown); deprecated; release < 7 days old; maintainers changed; dependencies added; new network/process/env use | manual-review |
 | Not checked | a required check failed and nothing worse was found (registry, OSV, tarball, private/git source) | manual-review |
 | Low risk / No known issues found | every check completed, no finding above "low" | allow-with-approval (never automatic) |
+
+A registry error that is not a 404 (network, 429, 5xx, malformed response) is never Blocked and never reported as "not found": it is Not checked. Every status, including Low, requires explicit confirmation before installing.
 
 Precedence: Blocked > High > Review > Not checked > Low. A failed check is always listed in the findings even when a higher status wins.
 

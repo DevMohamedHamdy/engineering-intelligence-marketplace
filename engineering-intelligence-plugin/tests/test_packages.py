@@ -26,7 +26,7 @@ class Fake:
     """Offline registry + OSV. Records every request so tests can assert on traffic."""
     def __init__(self):
         self.packuments, self.tarballs, self.vulns, self.details = {}, {}, {}, {}
-        self.osv_down = self.registry_down = None
+        self.osv_down = self.registry_down = self.registry_error = None
         self.calls, self.bodies = [], []
 
     def add(self, name, versions, latest=None, created=400, tags=None):
@@ -49,7 +49,7 @@ class Fake:
         if url in self.tarballs:
             return self.tarballs[url]
         name = urllib.parse.unquote(url[len("https://registry.npmjs.org/"):])
-        if self.registry_down and (self.registry_down is True or name in self.registry_down): raise I.FetchError("rate_limited", "HTTP 429")
+        if self.registry_down and (self.registry_down is True or name in self.registry_down): raise (self.registry_error or I.FetchError("rate_limited", "HTTP 429"))
         if name in self.packuments: return json.dumps(self.packuments[name]).encode()
         raise I.FetchError("not_found", "HTTP 404")
 
@@ -150,7 +150,7 @@ class UpdateReviewTests(unittest.TestCase):
 
     def good(self, extra=None):
         base = {"scripts": {}, "_npmUser": {"name": "jdd"}, "maintainers": [{"name": "jdd"}], "repository": {"url": "git+https://github.com/lodash/lodash.git"}, "dist": {"attestations": {"url": "x"}}}
-        self.f.add("lodash", {"4.17.20": dict(base, _t=iso(300)), "4.17.21": dict(base, _t=iso(60), **(extra or {}))})
+        self.f.add("lodash", {"4.17.19": dict(base, _t=iso(500)), "4.17.20": dict(base, _t=iso(300)), "4.17.21": dict(base, _t=iso(60), **(extra or {}))})
 
     def test_clean_candidate_is_low_not_safe(self):
         self.good(); r = self.review()
@@ -196,7 +196,7 @@ class UpdateReviewTests(unittest.TestCase):
         self.f.registry_down = True; r = self.review()
         self.assertEqual(r["status"], R.NOT_CHECKED); self.assertEqual(r["checks"]["registry"]["state"], "failed")
         self.f.registry_down = None; self.good()
-        self.assertEqual(self.review(to="9.9.9")["status"], R.NOT_CHECKED)
+        self.assertEqual(self.review(to="9.9.9")["status"], R.BLOCKED)    # package exists, version confirmed absent (404): see NpmExistenceTests
 
     def test_tarball_failure_does_not_hide_other_results(self):
         self.good(); self.f.tarballs.clear()
@@ -287,6 +287,121 @@ class FullAuditTests(unittest.TestCase):
         res = R.request("review lodash@4.17.21", str(self.root), self.f.src())
         self.assertEqual((res["mode"], res["version"]), ("update", "4.17.21"))
         self.assertEqual(R.request("hello there friend", str(self.root), self.f.src())["mode"], "unrecognized")
+
+
+class NpmExistenceTests(unittest.TestCase):
+    """A confirmed registry 404 is Blocked with an alert; every other failure is Not checked and never says 'does not exist'."""
+    def setUp(self):
+        self.f = Fake(); self.t, self.root = project(NPM_LOCK, name="package-lock.json"); self.addCleanup(self.t.cleanup)
+
+    def rev(self, name="ghost-pkg", **kw): return R.review_update(str(self.root), name, src=self.f.src(), **kw)
+
+    def test_real_404_is_blocked_with_alert_and_no_other_lookups(self):
+        r = self.rev()
+        self.assertEqual((r["status"], r["decision"], r["exists"]), (R.BLOCKED, "block", False))
+        md = R.render(r)
+        self.assertIn("SECURITY ALERT", md); self.assertIn("not found on npm", md); self.assertIn("https://www.npmjs.com/package/ghost-pkg", md)
+        self.assertFalse(any("osv" in c[1] for c in self.f.calls))         # nothing else is looked up for a nonexistent package
+
+    def test_scoped_404_is_blocked(self):
+        self.assertEqual(self.rev("@nobody/ghost")["status"], R.BLOCKED)
+
+    def test_missing_version_of_existing_package_is_blocked_with_alert(self):
+        self.f.add("real", {"1.0.0": {}, "1.1.0": {}, "1.2.0": {}})
+        r = self.rev("real", to="9.9.9"); self.assertEqual(r["status"], R.BLOCKED); self.assertTrue(r["exists"]); self.assertIn("version real@9.9.9 was not found on npm", R.render(r))
+
+    def test_failures_are_not_checked_never_blocked_or_nonexistent(self):
+        self.f.add("real", {"1.0.0": {}, "1.1.0": {}, "1.2.0": {}})
+        for err in (I.FetchError("rate_limited", "HTTP 429"), I.FetchError("network", "URLError"), I.FetchError("http", "HTTP 503"),
+                    I.FetchError("bad_data", "response was not valid JSON"), I.FetchError("blocked", "host not allowed")):
+            self.f.registry_down, self.f.registry_error = True, err
+            r = self.rev("real"); md = R.render(r)
+            self.assertEqual((r["status"], r["decision"], r["exists"]), (R.NOT_CHECKED, "manual-review", None), err.kind)
+            self.assertNotIn("not found on npm", md); self.assertNotIn("SECURITY ALERT", md); self.assertIn("Not checked", md)
+
+    def test_non_404_error_for_missing_package_stays_not_checked(self):
+        self.f.registry_down, self.f.registry_error = True, I.FetchError("http", "HTTP 500")
+        self.assertEqual(self.rev("ghost-pkg")["status"], R.NOT_CHECKED)
+
+    def test_full_audit_blocks_locked_package_missing_from_npm_but_not_on_errors(self):
+        for n, v in [("lodash", "4.17.20"), ("jest", "29.0.0"), ("slow-dep", "2.0.0"), ("@s/pkg", "3.1.0")]: self.f.add(n, {v: {}})
+        res = R.review_all(str(self.root), self.f.src()); by = {p["name"]: p for p in res["packages"]}
+        self.assertEqual(by["evil-dep"]["status"], R.BLOCKED); self.assertIn("not found on npm", R.render(res))     # evil-dep is not in the fake registry
+        self.assertEqual(by["lodash"]["status"], R.LOW)
+        f2 = Fake(); f2.registry_down, f2.registry_error = True, I.FetchError("network", "URLError")
+        res2 = R.review_all(str(self.root), f2.src()); self.assertEqual(res2["counts"][R.BLOCKED], 0)
+
+
+class HistoryPolicyTests(unittest.TestCase):
+    """Established = first published >= 30 days ago AND >= 3 published versions (configurable). Always needs confirmation; URL shown."""
+    def setUp(self):
+        self.f = Fake(); self.t, self.root = project(NPM_LOCK, name="package-lock.json"); self.addCleanup(self.t.cleanup)
+
+    def rev(self, name, nver, created, **kw):
+        self.f.add(name, {"1.%d.0" % i: {"_t": iso(created - i)} for i in range(nver)}, created=created)
+        return R.review_update(str(self.root), name, src=self.f.src(), **kw)
+
+    def ids(self, r): return {s["id"] for s in r["signals"]}
+
+    def test_established_is_low_but_still_needs_confirmation(self):
+        r = self.rev("old", 3, 400)
+        self.assertTrue(r["facts"]["established_history"]); self.assertNotIn("insufficient-history", self.ids(r))
+        self.assertEqual((r["status"], r["decision"], r["confirmation_required"]), (R.LOW, "allow-with-approval", True))
+        md = R.render(r); self.assertIn("Explicit confirmation required", md); self.assertIn("not a guarantee", md.lower())
+
+    def test_too_young_requires_confirmation_and_shows_url(self):
+        r = self.rev("young", 5, 10)
+        self.assertFalse(r["facts"]["established_history"]); self.assertEqual((r["status"], r["decision"]), (R.REVIEW, "manual-review"))
+        md = R.render(r); self.assertIn("insufficient package history", md.lower()); self.assertIn("first published 10.0 days ago (policy: at least 30)", md)
+        self.assertIn("https://www.npmjs.com/package/young", md)
+
+    def test_too_few_versions_requires_confirmation(self):
+        r = self.rev("thin", 2, 400)
+        self.assertEqual(r["status"], R.REVIEW); self.assertIn("2 published versions (policy: at least 3)", R.render(r))
+
+    def test_both_conditions_must_hold_and_boundaries(self):
+        self.assertIn("insufficient-history", self.ids(self.rev("a", 2, 10)))
+        self.assertNotIn("insufficient-history", self.ids(self.rev("b", 3, 30)))          # exactly 30 days and 3 versions qualifies
+        self.assertIn("insufficient-history", self.ids(self.rev("c", 3, 29.9)))
+        self.assertIn("insufficient-history", self.ids(self.rev("d", 2, 400)))
+
+    def test_missing_creation_date_is_not_established(self):
+        self.f.add("nodate", {"1.0.0": {}, "1.1.0": {}, "1.2.0": {}}); del self.f.packuments["nodate"]["time"]["created"]
+        r = R.review_update(str(self.root), "nodate", src=self.f.src())
+        self.assertIn("first-publish date unavailable", R.render(r))
+
+    def test_policy_is_configurable_by_argument_env_and_cli(self):
+        self.assertEqual(self.rev("p1", 2, 400, policy={"min_versions": 2})["status"], R.LOW)
+        self.assertEqual(self.rev("p2", 3, 10, policy={"min_age_days": 5})["status"], R.LOW)
+        self.assertEqual(self.rev("p3", 3, 400, policy={"min_versions": 10})["status"], R.REVIEW)
+        self.assertEqual(R.load_policy(env={"EI_PACKAGES_MIN_AGE_DAYS": "90", "EI_PACKAGES_MIN_VERSIONS": "5"}), {"min_age_days": 90.0, "min_versions": 5, "min_release_age_days": 7.0})
+        self.assertEqual(R.load_policy({"min_age_days": 1}, env={"EI_PACKAGES_MIN_AGE_DAYS": "90"})["min_age_days"], 1.0)       # explicit beats env
+        self.assertEqual(R.load_policy(env={}), R.DEFAULT_POLICY); self.assertEqual((R.DEFAULT_POLICY["min_age_days"], R.DEFAULT_POLICY["min_versions"]), (30.0, 3))
+        for bad in ({"min_age_days": "abc"}, {"min_versions": -1}, {"nope": 1}):
+            with self.assertRaises(ValueError): R.load_policy(bad, env={})
+        with self.assertRaises(ValueError): R.load_policy(env={"EI_PACKAGES_MIN_VERSIONS": "x"})
+        with self.assertRaises(SystemExit), mock.patch("sys.stderr"): R.main(["update", "x", "--min-versions", "-3", "--project", str(self.root)])
+
+    def test_recent_release_of_established_package_is_still_flagged(self):
+        self.f.add("oldpkg", {"1.0.0": {"_t": iso(300)}, "1.1.0": {"_t": iso(200)}, "1.2.0": {"_t": iso(2)}}, created=400)
+        r = R.review_update(str(self.root), "oldpkg", src=self.f.src())
+        self.assertEqual(r["status"], R.REVIEW); self.assertIn("new-release", self.ids(r))     # established history does not waive other signals
+
+    def test_package_without_lockfile_baseline_still_reviewed_and_url_shown(self):
+        self.f.add("newpkg", {"1.0.0": {"_t": iso(3)}}, created=3)
+        r = R.review_update(str(self.root), "newpkg", src=self.f.src())
+        self.assertIsNone(r["current"]); md = R.render(r)
+        self.assertIn("(not in lockfile)", md); self.assertIn("https://www.npmjs.com/package/newpkg", md)
+        self.assertEqual(r["status"], R.REVIEW); self.assertTrue({"insufficient-history", "new-release"} <= self.ids(r))
+        self.assertFalse(self.ids(r) & {"publisher-changed", "maintainers-changed", "provenance-lost", "dependencies-added"})   # these need a baseline
+        self.assertEqual(r["checks"]["osv"]["state"], "ok"); self.assertEqual(r["checks"]["static-scan"]["state"], "ok")
+
+    def test_url_for_scoped_package(self):
+        self.assertEqual(R.npm_url("@s/pkg"), "https://www.npmjs.com/package/@s/pkg")
+
+    def test_request_tag_or_range_reviews_latest(self):
+        self.f.add("real", {"1.0.0": {}, "1.1.0": {}, "1.2.0": {}})
+        self.assertEqual(R.request("review real@latest", str(self.root), self.f.src())["version"], "1.2.0")
 
 
 class SafetyTests(unittest.TestCase):

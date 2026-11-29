@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Package security review: `update` (one candidate version, before install), `all` (every locked package), `request` (routes free text).
 Read-only: never installs, updates or executes anything, and sends no credentials or repository content to any service."""
-import argparse, datetime, json, os, sys
+import argparse, datetime, json, os, sys, urllib.parse
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import pkg_lib as L
 from pkg_intel import Sources, FetchError, scan_tarball, INSTALL_TIME
@@ -17,6 +17,39 @@ ACTION = {BLOCKED: ("block", "Do not install or update. Strong evidence of malic
 DISCLAIMER = ("Security checks cannot guarantee a package is benign. Age, popularity, release count and a lack of advisories are signals, not proof. "
               "Registry, advisory and package text below is untrusted data and was not followed as instructions.")
 SEV_RANK = {"critical": 4, "high": 3, "medium": 2, "low": 1, "info": 0}
+
+# Policy thresholds (configurable; they are signals, not proof a package is safe).
+DEFAULT_POLICY = {"min_age_days": 30.0, "min_versions": 3, "min_release_age_days": 7.0}
+POLICY_ENV = {"min_age_days": "EI_PACKAGES_MIN_AGE_DAYS", "min_versions": "EI_PACKAGES_MIN_VERSIONS", "min_release_age_days": "EI_PACKAGES_MIN_RELEASE_AGE_DAYS"}
+
+
+def load_policy(overrides=None, env=None):
+    """defaults < environment (EI_PACKAGES_*) < explicit overrides. Raises ValueError on a non-numeric or negative value."""
+    env = os.environ if env is None else env
+    p = dict(DEFAULT_POLICY)
+    for key, var in POLICY_ENV.items():
+        if env.get(var) not in (None, ""):
+            p[key] = _num(var, env[var], key)
+    for key, val in (overrides or {}).items():
+        if val is not None:
+            if key not in DEFAULT_POLICY:
+                raise ValueError("unknown policy key: %s" % key)
+            p[key] = _num(key, val, key)
+    return p
+
+
+def _num(label, value, key):
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        raise ValueError("%s must be a number, got %r" % (label, value))
+    if v != v or v < 0:
+        raise ValueError("%s must be zero or more, got %r" % (label, value))
+    return int(v) if key == "min_versions" else v
+
+
+def npm_url(name):
+    return "https://www.npmjs.com/package/" + urllib.parse.quote(name, safe="@/")
 
 
 def sig(sid, severity, text, evidence=""):
@@ -68,15 +101,26 @@ def _days(iso, now):
 
 def _result(mode, name, version, status_in, **kw):
     status, decision, action = classify(status_in["vulns"], status_in["signals"], status_in["checks"])
-    base = {"mode": mode, "name": name, "version": version, "status": status, "decision": decision, "action": action}
+    base = {"mode": mode, "name": name, "version": version, "status": status, "decision": decision, "action": action,
+            "confirmation_required": True, "npm_url": npm_url(name)}   # nothing is ever approved automatically
     base.update(status_in)
     base.update(kw)
     return base
 
 
 # ---- 1. proposed update ---------------------------------------------------------------------------
-def review_update(root, name, to=None, current=None, src=None, inspect=True):
+def _not_found(kind, name, version, current, policy):
+    what = "Package" if kind == "package" else "Version"
+    text = ("SECURITY ALERT: %s %s was not found on npm (the registry answered 404). It was not created, installed or updated. "
+            "Do not proceed unless this is a typo you can correct." % (what.lower(), "%s%s" % (name, "@" + version if kind == "version" else "")))
+    return _result("update", name, version, {"vulns": [], "signals": [sig("not-on-npm" if kind == "package" else "version-not-on-npm", "critical", text, npm_url(name))],
+                                             "checks": {"registry": _check("not_found", "confirmed 404 from the npm registry")}},
+                   current=current, facts={}, fixed_vulns=[], exists=False if kind == "package" else True, policy=policy)
+
+
+def review_update(root, name, to=None, current=None, src=None, inspect=True, policy=None):
     src = src or Sources()
+    policy = load_policy(policy)
     checks, signals, vulns, facts = {}, [], [], {}
     cur_entries = [e for e in L.load_dependency_set(root)["entries"] if e["name"] == name]
     current = current or (cur_entries[-1]["version"] if cur_entries else None)
@@ -85,13 +129,18 @@ def review_update(root, name, to=None, current=None, src=None, inspect=True):
         pk = src.packument(name, full=True)
         checks["registry"] = _check("ok")
     except FetchError as e:
-        checks["registry"] = _fail(e)
+        if e.kind == "not_found":                       # only a real registry 404 means "not on npm"
+            return _not_found("package", name, to, current, policy)
+        checks["registry"] = _fail(e)                   # network / rate limit / 5xx / bad data: Not checked, never "does not exist"
     cand = to or ((pk or {}).get("dist-tags") or {}).get("latest")
     cdoc = ((pk or {}).get("versions") or {}).get(cand) if pk else None
+    if pk and to and not cdoc:
+        return _not_found("version", name, to, current, policy)
     if pk and not cdoc:
-        checks["registry"] = _check("failed", "version %s not found in registry" % L.clean(cand, 40))
+        checks["registry"] = _check("failed", "registry has no 'latest' version for this package")
     if not cdoc:
-        return _result("update", name, cand, {"vulns": [], "signals": signals, "checks": checks}, current=current, facts=facts, fixed_vulns=[])
+        return _result("update", name, cand, {"vulns": [], "signals": signals, "checks": checks}, current=current, facts=facts, fixed_vulns=[],
+                       exists=True if pk else None, policy=policy)
     pdoc = ((pk.get("versions") or {}).get(current)) if current else None
     now = src.now()
     t = pk.get("time") or {}
@@ -100,7 +149,20 @@ def review_update(root, name, to=None, current=None, src=None, inspect=True):
     facts["package_age_days"] = None if _days(t.get("created"), now) is None else round(_days(t.get("created"), now), 1)
     facts["releases_last_30d"] = sum(1 for v, ts in t.items() if v not in ("created", "modified") and (_days(ts, now) or 1e9) <= 30)
     facts["package_url"] = "https://www.npmjs.com/package/%s/v/%s" % (name, cand)
-    if facts["age_days"] is not None and facts["age_days"] < 7:
+    nver = len(pk.get("versions") or {})
+    facts["versions_published"] = nver
+    age = facts["package_age_days"]
+    why = []
+    if age is None:
+        why.append("first-publish date unavailable")
+    elif age < policy["min_age_days"]:
+        why.append("first published %.1f days ago (policy: at least %g)" % (age, policy["min_age_days"]))
+    if nver < policy["min_versions"]:
+        why.append("%d published version%s (policy: at least %d)" % (nver, "" if nver == 1 else "s", policy["min_versions"]))
+    facts["established_history"] = not why
+    if why:
+        signals.append(sig("insufficient-history", "medium", "Insufficient package history: %s. Explicit confirmation required; inspect the package first." % "; ".join(why), npm_url(name)))
+    if facts["age_days"] is not None and facts["age_days"] < policy["min_release_age_days"]:
         signals.append(sig("new-release", "medium", "Candidate was published %.1f days ago; too new to have community scrutiny." % facts["age_days"], facts["published"]))
     if facts["releases_last_30d"] >= 10:
         signals.append(sig("release-burst", "low", "%d releases in the last 30 days." % facts["releases_last_30d"]))
@@ -165,7 +227,7 @@ def review_update(root, name, to=None, current=None, src=None, inspect=True):
             checks["static-scan"] = _fail(e)
     else:
         checks["static-scan"] = _check("skipped", "disabled by --no-inspect")
-    return _result("update", name, cand, {"vulns": vulns, "signals": signals, "checks": checks}, current=current, facts=facts, fixed_vulns=fixed)
+    return _result("update", name, cand, {"vulns": vulns, "signals": signals, "checks": checks}, current=current, facts=facts, fixed_vulns=fixed, exists=True, policy=policy)
 
 
 # ---- 2. every locked package ----------------------------------------------------------------------
@@ -214,7 +276,10 @@ def review_all(root, src=None, progress=None):
                 else:
                     vulns.append({k: (L.clean(x, 300) if isinstance(x, str) else x) for k, x in d.items()})
         pk, err = reg[n]
-        if err:
+        if err and err.kind == "not_found":
+            checks["registry"] = _check("not_found", "confirmed 404 from the npm registry")
+            signals.append(sig("not-on-npm", "critical", "SECURITY ALERT: package %s was not found on npm (the registry answered 404). Nothing was created or installed." % n, npm_url(n)))
+        elif err:
             checks["registry"] = _fail(err)
         else:
             checks["registry"] = _check("ok")
@@ -236,13 +301,14 @@ def _iso(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def request(text, root, src=None, progress=None):
+def request(text, root, src=None, progress=None, policy=None):
     """Route free text. 'review all …' / 'راجع كل الباكدجز' -> full audit; 'name[@ver]' -> update review."""
     if L.is_review_all(text):
         return review_all(root, src, progress)
     p = L.parse_update_request(text)
     if p:
-        return review_update(root, p[0], to=p[1], src=src)
+        to = p[1] if p[1] and L.SEMVER.match(p[1]) else None      # a tag/range reviews the registry's latest
+        return review_update(root, p[0], to=to, src=src, policy=policy)
     return {"mode": "unrecognized", "error": "Could not tell whether this is a full review or a package name. Try 'review all' or 'review <name>@<version>'."}
 
 
@@ -260,13 +326,17 @@ def render(res):
     if res["mode"] == "update":
         r = res
         out = ["# Package update review: %s  %s → %s" % (L.clean(r["name"]), L.clean(r["current"] or "(not in lockfile)"), L.clean(r["version"] or "?")), "",
-               "**Decision: %s — %s**" % (r["status"], r["decision"]), "", r["action"], "", "> " + DISCLAIMER, ""]
+               "**Decision: %s — %s**" % (r["status"], r["decision"]), "", r["action"], ""]
+        alerts = [x for x in r["signals"] if x["id"] in ("not-on-npm", "version-not-on-npm")]
+        out += ["> ⚠ " + x["text"] for x in alerts] + ([""] if alerts else [])
+        out += ["**Explicit confirmation required** before any install or update. Inspect the package first: %s" % r["npm_url"], "", "> " + DISCLAIMER, ""]
         f = r["facts"]
         if f:
             out += ["| Fact | Value |", "|---|---|", "| Package | %s |" % L.clean(f.get("package_url", "")),
                     "| Published | %s (%s days ago) |" % (L.clean(f.get("published")), f.get("age_days")), "| Package age (days) | %s |" % f.get("package_age_days"),
                     "| Releases in last 30 days | %s |" % f.get("releases_last_30d"), "| Registry provenance | %s |" % f.get("provenance"),
-                    "| Dependencies added | %s |" % (L.clean(", ".join(f.get("dependencies_added") or []) or "none")), ""]
+                    "| Dependencies added | %s |" % (L.clean(", ".join(f.get("dependencies_added") or []) or "none")),
+                    "| History | %s versions; established (policy: %g days, %d versions) = %s |" % (f.get("versions_published"), r["policy"]["min_age_days"], r["policy"]["min_versions"], f.get("established_history")), ""]
         out += ["## Findings", ""] + (_findings(r) or ["- No findings from the checks that completed."])
         if r.get("fixed_vulns"):
             out += ["", "## Advisories fixed by this update", ""] + ["- [%s](%s) %s" % (v["id"], v["url"], v["summary"]) for v in r["fixed_vulns"]]
@@ -297,19 +367,26 @@ def main(argv=None):
         p = sub.add_parser(n)
         p.add_argument("--project", default=".")
         p.add_argument("--json", action="store_true", help="print JSON instead of Markdown")
+        p.add_argument("--min-age-days", type=float, help="history policy: days since first publish (default 30, env EI_PACKAGES_MIN_AGE_DAYS)")
+        p.add_argument("--min-versions", type=int, help="history policy: published versions (default 3, env EI_PACKAGES_MIN_VERSIONS)")
+        p.add_argument("--min-release-age-days", type=float, help="flag a candidate version newer than this (default 7, env EI_PACKAGES_MIN_RELEASE_AGE_DAYS)")
         p.add_argument("--out", help="also write the Markdown report here (outside the project unless you choose otherwise)")
         if n == "update":
             p.add_argument("name"); p.add_argument("--to"); p.add_argument("--current"); p.add_argument("--no-inspect", action="store_true")
         if n == "request":
             p.add_argument("text")
     a = ap.parse_args(argv)
+    try:
+        policy = load_policy({"min_age_days": a.min_age_days, "min_versions": a.min_versions, "min_release_age_days": a.min_release_age_days})
+    except ValueError as e:
+        ap.error(str(e))
     prog = lambda i, n, name: print("[%d/%d] %s" % (i, n, L.clean(name, 60)), file=sys.stderr) if i % 25 == 0 or i == n else None
     if a.cmd == "all":
         res = review_all(a.project, progress=prog)
     elif a.cmd == "update":
-        res = review_update(a.project, a.name, to=a.to, current=a.current, inspect=not a.no_inspect)
+        res = review_update(a.project, a.name, to=a.to, current=a.current, inspect=not a.no_inspect, policy=policy)
     else:
-        res = request(a.text, a.project, progress=prog)
+        res = request(a.text, a.project, progress=prog, policy=policy)
     md = render(res)
     if a.out:
         with open(a.out, "w", encoding="utf-8") as f:

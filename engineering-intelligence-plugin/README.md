@@ -16,7 +16,7 @@ Every task starts with automatic project discovery (stack, resolved versions, ar
 
 ## Package security review — `/ei:packages`
 
-A third skill: before a package is installed or updated, check the candidate version (advisories, publisher/provenance changes, install scripts, added dependencies, static code indicators); or say `review all` / `راجع كل الباكدجز` to audit every locked package (direct, transitive, dev, optional) from `package-lock.json`, `pnpm-lock.yaml` or `yarn.lock`. Read-only — never installs or updates; failed checks are reported as Not checked, never skipped; no result is called "safe". Needs no credentials (public registry + OSV). See `skills/packages/SKILL.md`.
+A third skill: before a package is installed or updated, check the candidate version (advisories, publisher/provenance changes, install scripts, added dependencies, static code indicators); or say `review all` / `راجع كل الباكدجز` to audit every locked package (direct, transitive, dev, optional) from `package-lock.json`, `pnpm-lock.yaml` or `yarn.lock`. Read-only — never installs or updates; failed checks are reported as Not checked, never skipped; no result is called "safe". A package missing from npm (confirmed 404) is Blocked; one first published under 30 days ago or with under 3 versions needs explicit confirmation with its npm URL (both configurable). A PreToolUse hook (`hooks/install_guard.py`) asks before — or denies — npm/pnpm/Yarn install, add and update commands Claude runs; it never auto-allows. Needs no credentials (public registry + OSV). See `skills/packages/SKILL.md`.
 
 ## Performance engineering — `/ei:performance` (Phase A)
 
@@ -62,7 +62,7 @@ Details: `skills/run/references/architecture-strategy.md`. Used for large refact
 
 ```text
 .claude-plugin/plugin.json
-skills/packages/        # /ei:packages — SKILL.md, references/, scripts/ (pkg_lib, pkg_intel, pkg_review)
+skills/packages/        # /ei:packages — SKILL.md, references/, scripts/ (pkg_lib, pkg_intel, pkg_review, pkg_guard)
 skills/performance/     # /ei:performance — SKILL.md, references/, scripts/ (discover_*, perf_*, ios/, android/), templates/
 skills/run/
   SKILL.md              # orchestration: tasks, scopes, gates, review loop

@@ -31,7 +31,7 @@ def parse_update_request(text):
     """'review lodash@4.17.21' / 'update axios to 1.7.0' / 'check @scope/pkg' -> (name, version|None) or None."""
     t = re.sub(r"[`'\"]", "", text or "").strip()
     t = re.sub(r"^(please\s+)?(review|check|audit|update|upgrade|bump|install|add)\s+(the\s+)?(package\s+)?", "", t, flags=re.I)
-    m = re.match(r"^(%s)(?:@(\d[\w.+-]*))?(?:\s+(?:to|->)\s+(?:v(?:ersion)?\s*)?(\d[\w.+-]*))?\s*$" % NAME, t, re.I)
+    m = re.match(r"^(%s)(?:@([^\s@]+))?(?:\s+(?:to|->)\s+(?:v(?:ersion)?\s*)?(\d[\w.+-]*))?\s*$" % NAME, t, re.I)
     if not m:
         return None
     return m.group(1), (m.group(2) or m.group(3))
