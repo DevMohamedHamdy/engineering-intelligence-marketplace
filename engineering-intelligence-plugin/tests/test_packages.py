@@ -231,6 +231,21 @@ class FullAuditTests(unittest.TestCase):
         for n in by: self.assertIn("| %s |" % n, md)
         self.assertIn("cannot guarantee", md); self.assertIn("Checked at", md)
 
+    def test_behind_latest_is_listed_but_does_not_change_status(self):
+        res = self.audit(); by = self.by(res)
+        self.assertEqual(by["lodash"]["status"], R.LOW)
+        self.assertIn("behind-latest", {x["id"] for x in by["lodash"]["signals"]})
+        self.assertIn("major", [x for x in by["jest"]["signals"] if x["id"] == "behind-latest"][0]["text"])
+        self.assertNotIn("behind-latest", {x["id"] for x in by["slow-dep"]["signals"]})      # already on latest
+        md = R.render(res); sec = md.split("## Behind latest")[1].split("\n## ")[0]
+        self.assertIn("| lodash | 4.17.20 | 4.17.21 |", sec); self.assertNotIn("slow-dep", sec)
+
+    def test_behind_latest_helper(self):
+        b = L.behind_latest
+        self.assertEqual(b("1.20.0", "1.21.1")[0], "minor"); self.assertEqual(b("0.30.0", "1.21.1")[0], "major"); self.assertEqual(b("1.2.3", "1.2.9")[0], "patch")
+        for pair in [("1.21.1", "1.21.1"), ("2.0.0", "1.9.0"), ("1.0.0-beta.1", "1.0.0"), ("1.0.0", "2.0.0-rc.1"), (None, "1.0.0"), ("1.0.0", None)]:
+            self.assertIsNone(b(*pair), pair)
+
     def test_vulnerable_and_malicious_transitive(self):
         self.f.vulns = {("lodash", "4.17.20"): ["GHSA-a"], ("evil-dep", "1.0.0"): ["MAL-1"]}
         self.f.details = {"GHSA-a": osv("GHSA-a", "HIGH", "Prototype pollution", "4.17.21"), "MAL-1": osv("MAL-1", "CRITICAL", "Malicious code in evil-dep")}

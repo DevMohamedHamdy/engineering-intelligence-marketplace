@@ -285,6 +285,9 @@ def review_all(root, src=None, progress=None):
             checks["registry"] = _check("ok")
             common["latest"] = L.clean(((pk.get("dist-tags") or {}).get("latest")), 40)
             vd = (pk.get("versions") or {}).get(v) or {}
+            bl = L.behind_latest(v, common["latest"])
+            if bl:                                              # advisory feeds lag: an old version is worth knowing about even with no advisory
+                signals.append(sig("behind-latest", "low", bl[1], "%s → %s" % (L.clean(v, 40), common["latest"])))
             if not vd:
                 signals.append(sig("version-not-in-registry", "medium", "Locked version is not listed in the registry (removed or unpublished?)."))
             if vd.get("deprecated"):
@@ -351,6 +354,15 @@ def render(res):
     pk = sorted(res["packages"], key=lambda r: (ORDER.index(r["status"]), r["name"]))
     out += ["", "## All packages", "", "| Package | Version | Kind | Latest | Status | Action |", "|---|---|---|---|---|---|"]
     out += ["| %s | %s | %s | %s | %s | %s |" % (L.clean(r["name"]), L.clean(r["version"]), r["kind"], r["latest"] or "unknown", r["status"], r["decision"]) for r in pk]
+    behind = [(r, x) for r in pk for x in r["signals"] if x["id"] == "behind-latest"]
+    behind.sort(key=lambda t: (not t[0]["kind"].startswith("direct"), t[0]["name"]))
+    if behind:
+        out += ["", "## Behind latest", "", "Advisory feeds can lag a new disclosure by hours or days, so an old version may carry a problem nobody has listed yet. "
+                "Not a finding by itself; listed so you can decide whether to update (run `update <name>` to review the candidate first).", "",
+                "| Package | Locked | Latest | Kind |", "|---|---|---|---|"]
+        out += ["| %s | %s | %s | %s |" % (L.clean(r["name"]), L.clean(r["version"]), r["latest"], r["kind"]) for r, _ in behind[:100]]
+        if len(behind) > 100:
+            out.append("\n…and %d more." % (len(behind) - 100))
     detail = [r for r in pk if r["status"] != LOW]
     if detail:
         out += ["", "## Findings", ""]

@@ -6,6 +6,7 @@ LOCKFILES = ("package-lock.json", "npm-shrinkwrap.json", "pnpm-lock.yaml", "yarn
 UNSUPPORTED = {"Podfile.lock": "CocoaPods", "Gemfile.lock": "RubyGems", "poetry.lock": "PyPI", "Pipfile.lock": "PyPI",
                "requirements.txt": "PyPI", "Cargo.lock": "crates.io", "composer.lock": "Packagist", "go.sum": "Go modules"}
 SEMVER = re.compile(r"^\d+\.\d+\.\d+")
+_STABLE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 NAME = r"(?:@[a-z0-9][\w.-]*/)?[a-z0-9][\w.-]*"
 
 # ---- request routing ------------------------------------------------------------------------
@@ -35,6 +36,20 @@ def parse_update_request(text):
     if not m:
         return None
     return m.group(1), (m.group(2) or m.group(3))
+
+
+def behind_latest(locked, latest):
+    """None, or (gap, text) when a stable `locked` version is older than the stable `latest`; gap is major|minor|patch.
+    Prereleases and anything not plain x.y.z are never compared."""
+    a, b = _STABLE.match(locked or ""), _STABLE.match(latest or "")
+    if not (a and b):
+        return None
+    a, b = tuple(map(int, a.groups())), tuple(map(int, b.groups()))
+    if a >= b:
+        return None
+    gap = "major" if a[0] < b[0] else "minor" if a[1] < b[1] else "patch"
+    n = b[0] - a[0] if gap == "major" else b[1] - a[1] if gap == "minor" else b[2] - a[2]
+    return gap, "Locked %s is %d %s version%s behind the registry's latest %s." % (locked, n, gap, "" if n == 1 else "s", latest)
 
 
 # ---- output hygiene (registry/advisory text is untrusted data) -------------------------------
